@@ -116,16 +116,15 @@ public class SplashPresenter extends BasePresenter<SplashView> {
     }
 
     private void runBackgroundTasks() {
-        // A direct video launch can still be resolving YouTube's integrity/signature
-        // challenge when this delayed task fires. Warming the same media service and
-        // refreshing launcher channels at that point competes with the critical
-        // playback path. Browse initialization will schedule these jobs again.
+        // Avoid competing with a direct video launch while the player initializes.
         boolean playerInForeground = getViewManager().isPlayerInForeground();
         if (!playerInForeground) {
-            YouTubeServiceManager.instance().refreshCacheIfNeeded(); // warm up player engine
-            Utils.updateChannels(getContext());
+            YouTubeServiceManager.instance().warmUpCacheIfNeeded();
         }
         enableHistoryIfNeeded();
+        if (!playerInForeground) {
+            Utils.updateChannels(getContext());
+        }
         GDriveBackupWorker.schedule(getContext());
         LocalDriveBackupWorker.schedule(getContext());
     }
@@ -145,8 +144,7 @@ public class SplashPresenter extends BasePresenter<SplashView> {
     }
 
     private void checkForUpdates() {
-        // Never let a release-manifest download contend with a cold video start.
-        // A browse view initialization will schedule the automatic check again.
+        // Keep release-manifest downloads off the cold video-start path.
         if (getViewManager().isPlayerInForeground()) {
             return;
         }
