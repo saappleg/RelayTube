@@ -2,7 +2,7 @@ name: Sync SmartTube updates weekly
 
 on:
   schedule:
-    - cron: "0 9 * * 1"
+    - cron: "17 9 * * 1"
       timezone: "America/New_York"
   workflow_dispatch:
 
