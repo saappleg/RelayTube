@@ -47,6 +47,10 @@ EXO_PLAYER_CONTROLLER_PATH = (
     "common/src/main/java/com/liskovsoft/smartyoutubetv2/common/exoplayer/"
     "controller/ExoPlayerController.java"
 )
+SPLASH_PRESENTER_PATH = (
+    "common/src/main/java/com/liskovsoft/smartyoutubetv2/common/app/presenters/"
+    "SplashPresenter.java"
+)
 APP_VERSION_CHECKER_PATH = (
     "appupdatechecker2/src/main/java/com/liskovsoft/appupdatechecker2/"
     "core/AppVersionChecker.java"
@@ -565,6 +569,112 @@ def resolve_relaytube_exoplayer_conflict(source_commit: str) -> None:
     print("Preserved RelayTube playback startup diagnostics with upstream SABR live support.")
 
 
+def merge_relaytube_splash_presenter_contents(
+    upstream_contents: str, relaytube_contents: str
+) -> str:
+    newline = "\r\n" if "\r\n" in upstream_contents else "\n"
+    contents = upstream_contents.replace("\r\n", "\n")
+    relaytube = relaytube_contents.replace("\r\n", "\n")
+    relaytube_markers = (
+        "A direct video launch can still be resolving YouTube's integrity/signature",
+        "boolean playerInForeground = getViewManager().isPlayerInForeground();",
+        "YouTubeServiceManager.instance().refreshCacheIfNeeded();",
+        "Never let a release-manifest download contend with a cold video start.",
+        "if (getViewManager().isPlayerInForeground()) {",
+    )
+    if not all(marker in relaytube for marker in relaytube_markers):
+        raise RuntimeError(
+            "RelayTube SplashPresenter playback guards changed; "
+            "refusing automatic conflict resolution"
+        )
+
+    run_start = contents.find("    private void runBackgroundTasks() {")
+    run_end = contents.find(
+        "\n    private void showAccountSelectionIfNeeded()", run_start
+    )
+    if run_start < 0 or run_end < 0:
+        raise RuntimeError(
+            "Unexpected upstream SplashPresenter background tasks; "
+            "refusing automatic conflict resolution"
+        )
+    run_method = contents[run_start:run_end]
+    foreground_marker = (
+        "        boolean playerInForeground = getViewManager().isPlayerInForeground();\n"
+    )
+    if foreground_marker not in run_method:
+        run_method = replace_exactly_once(
+            run_method,
+            "        YouTubeServiceManager.instance().warmUpCacheIfNeeded();\n",
+            "        // Avoid competing with a direct video launch while the player initializes.\n"
+            + foreground_marker
+            + "        if (!playerInForeground) {\n"
+            + "            YouTubeServiceManager.instance().warmUpCacheIfNeeded();\n"
+            + "        }\n",
+            "SplashPresenter cache warm-up",
+        )
+        run_method = replace_exactly_once(
+            run_method,
+            "        Utils.updateChannels(getContext());\n",
+            "        if (!playerInForeground) {\n"
+            + "            Utils.updateChannels(getContext());\n"
+            + "        }\n",
+            "SplashPresenter channel refresh",
+        )
+    elif (
+        run_method.count("if (!playerInForeground) {") != 2
+        or run_method.count("YouTubeServiceManager.instance().warmUpCacheIfNeeded();") != 1
+        or run_method.count("Utils.updateChannels(getContext());") != 1
+    ):
+        raise RuntimeError(
+            "Upstream SplashPresenter playback guards are partial; "
+            "refusing automatic conflict resolution"
+        )
+    contents = contents[:run_start] + run_method + contents[run_end:]
+
+    check_start = contents.find("    private void checkForUpdates() {")
+    check_end = contents.find("\n    private void initVideoStateService()", check_start)
+    if check_start < 0 or check_end < 0:
+        raise RuntimeError(
+            "Unexpected upstream SplashPresenter update check; "
+            "refusing automatic conflict resolution"
+        )
+    check_method = contents[check_start:check_end]
+    foreground_check = "        if (getViewManager().isPlayerInForeground()) {\n"
+    if foreground_check in check_method:
+        if (
+            check_method.find(foreground_check) > check_method.find("BootDialogPresenter")
+            or "return;" not in check_method
+        ):
+            raise RuntimeError(
+                "Upstream SplashPresenter update guard is partial; "
+                "refusing automatic conflict resolution"
+            )
+    else:
+        check_method = replace_exactly_once(
+            check_method,
+            "        BootDialogPresenter updatePresenter = BootDialogPresenter.instance(getContext());\n",
+            "        // Keep release-manifest downloads off the cold video-start path.\n"
+            + foreground_check
+            + "            return;\n"
+            + "        }\n\n"
+            + "        BootDialogPresenter updatePresenter = BootDialogPresenter.instance(getContext());\n",
+            "SplashPresenter update check",
+        )
+    contents = contents[:check_start] + check_method + contents[check_end:]
+    return contents.replace("\n", "\r\n") if newline == "\r\n" else contents
+
+
+def resolve_relaytube_splash_presenter_conflict(source_commit: str) -> None:
+    upstream = git_file_contents(source_commit, SPLASH_PRESENTER_PATH, "upstream")
+    relaytube = git_file_contents("HEAD", SPLASH_PRESENTER_PATH, "RelayTube")
+    contents = merge_relaytube_splash_presenter_contents(upstream, relaytube)
+    destination = ROOT / SPLASH_PRESENTER_PATH
+    with destination.open("w", encoding="utf-8", newline="") as output:
+        output.write(contents)
+    git(["add", SPLASH_PRESENTER_PATH])
+    print("Preserved RelayTube playback-start guards in SplashPresenter.java.")
+
+
 def merge_relaytube_layout_contents(upstream_contents: str, relaytube_contents: str, path: str) -> str:
     upstream_ids = re.findall(r'\bandroid:id="([^"]+)"', upstream_contents)
     relaytube_ids = re.findall(r'\bandroid:id="([^"]+)"', relaytube_contents)
@@ -633,6 +743,7 @@ def sync_app_channel(channel: str, source_commit: str, module_commits: dict[str,
             "SharedModules",
             ERROR_FIXER_CONTROLLER_PATH,
             EXO_PLAYER_CONTROLLER_PATH,
+            SPLASH_PRESENTER_PATH,
             *RELAYTUBE_LAYOUT_PATHS,
         }
         unexpected = [item for item in conflicts if item not in allowed]
@@ -650,6 +761,8 @@ def sync_app_channel(channel: str, source_commit: str, module_commits: dict[str,
             resolve_relaytube_error_fixer_conflict(source_commit)
         if EXO_PLAYER_CONTROLLER_PATH in conflicts:
             resolve_relaytube_exoplayer_conflict(source_commit)
+        if SPLASH_PRESENTER_PATH in conflicts:
+            resolve_relaytube_splash_presenter_conflict(source_commit)
         for path in RELAYTUBE_LAYOUT_PATHS:
             if path in conflicts:
                 resolve_relaytube_layout_conflict(source_commit, path)
