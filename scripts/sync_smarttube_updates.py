@@ -47,6 +47,10 @@ EXO_PLAYER_CONTROLLER_PATH = (
     "common/src/main/java/com/liskovsoft/smartyoutubetv2/common/exoplayer/"
     "controller/ExoPlayerController.java"
 )
+APP_VERSION_CHECKER_PATH = (
+    "appupdatechecker2/src/main/java/com/liskovsoft/appupdatechecker2/"
+    "core/AppVersionChecker.java"
+)
 RELAYTUBE_LAYOUT_PATHS = (
     "smarttubetv/src/main/res/layout/leanback_list_preference_item_single.xml",
     "smarttubetv/src/main/res/layout/leanback_preference.xml",
@@ -152,7 +156,10 @@ def sync_module(path: Path, name: str, channel: str, source_ref: str) -> str:
             details = (result.stderr or result.stdout).strip()
             raise RuntimeError(f"Could not merge {name} upstream {target}: {details}")
 
-        unexpected = [item for item in conflicts if item != "SharedModules"]
+        allowed_conflicts = {"SharedModules"}
+        if name == "SharedModules":
+            allowed_conflicts.add(APP_VERSION_CHECKER_PATH)
+        unexpected = [item for item in conflicts if item not in allowed_conflicts]
         if unexpected:
             raise RuntimeError(f"Unresolved {name} conflicts: {', '.join(unexpected)}")
 
@@ -171,6 +178,9 @@ def sync_module(path: Path, name: str, channel: str, source_ref: str) -> str:
             )
             git(["checkout", "--detach", nested[2]], nested_path)
             git(["add", "SharedModules"], path)
+
+        if APP_VERSION_CHECKER_PATH in conflicts:
+            resolve_relaytube_app_version_checker_conflict(path, target)
 
         git(["submodule", "sync", "--recursive"], path)
         git(["submodule", "update", "--init", "--recursive"], path)
@@ -209,10 +219,12 @@ def replace_exactly_once(contents: str, old: str, new: str, description: str) ->
     return contents.replace(old, new, 1)
 
 
-def git_file_contents(revision: str, path: str, source_name: str) -> str:
+def git_file_contents(
+    revision: str, path: str, source_name: str, *, cwd: Path = ROOT
+) -> str:
     result = subprocess.run(
         ["git", "show", f"{revision}:{path}"],
-        cwd=ROOT,
+        cwd=cwd,
         capture_output=True,
     )
     if result.returncode:
@@ -283,6 +295,122 @@ def resolve_relaytube_error_fixer_conflict(source_commit: str) -> None:
         output.write(contents)
     git(["add", ERROR_FIXER_CONTROLLER_PATH])
     print("Preserved RelayTube DNS recovery in ErrorFixerController.java.")
+
+
+def merge_relaytube_app_version_checker_contents(
+    upstream_contents: str, relaytube_contents: str
+) -> str:
+    newline = "\r\n" if "\r\n" in upstream_contents else "\n"
+    contents = upstream_contents.replace("\r\n", "\n")
+    relaytube = relaytube_contents.replace("\r\n", "\n")
+    manifest_markers = (
+        'mVersionInfo = jo.optJSONObject("package");',
+        "Missing or invalid package object in update manifest",
+        "Keep the manifest extensible.",
+        "Update manifest contains no version entries",
+    )
+    if not all(marker in relaytube for marker in manifest_markers):
+        raise RuntimeError(
+            "RelayTube AppVersionChecker manifest handling changed; "
+            "refusing automatic conflict resolution"
+        )
+
+    cache_marker = (
+        '.appendQueryParameter("cache", String.valueOf(System.currentTimeMillis()))'
+    )
+    if cache_marker not in relaytube:
+        raise RuntimeError(
+            "RelayTube AppVersionChecker cache handling changed; "
+            "refusing automatic conflict resolution"
+        )
+
+    if "Keep the manifest extensible." in contents:
+        if not all(marker in contents for marker in manifest_markers):
+            raise RuntimeError(
+                "Upstream AppVersionChecker manifest handling is partial; "
+                "refusing automatic conflict resolution"
+            )
+    else:
+        loop_marker = "        for (final Iterator<String> i = jo.keys(); i.hasNext(); ) {\n"
+        latest_marker = "        final int latestVersionNumber = versionMap.firstKey();"
+        if contents.count(loop_marker) != 1 or contents.count(latest_marker) != 1:
+            raise RuntimeError(
+                "Unexpected upstream AppVersionChecker layout; "
+                "refusing automatic conflict resolution"
+            )
+        start = contents.index(loop_marker)
+        end = contents.index(latest_marker, start)
+        merged_manifest_logic = """        mVersionInfo = jo.optJSONObject("package");
+        if (mVersionInfo == null) {
+            throw new JSONException("Missing or invalid package object in update manifest");
+        }
+
+        for (final Iterator<String> i = jo.keys(); i.hasNext(); ) {
+            final String versionName = i.next();
+            if (versionName.equals("package")) {
+                continue;
+            }
+
+            // Keep the manifest extensible. Channel and other metadata may be
+            // represented by strings or arrays at the top level; only entries
+            // with a JSON object and versionCode describe an app version.
+            final JSONObject versionInfo = jo.optJSONObject(versionName);
+            if (versionInfo == null || !versionInfo.has("versionCode")) {
+                continue;
+            }
+
+            versionInfo.put("versionName", versionName);
+
+            final int versionCode = versionInfo.getInt("versionCode");
+            versionMap.put(versionCode, versionInfo);
+        }
+
+        if (versionMap.isEmpty()) {
+            throw new JSONException("Update manifest contains no version entries");
+        }
+"""
+        contents = contents[:start] + merged_manifest_logic + contents[end:]
+
+    if cache_marker not in contents:
+        contents = replace_exactly_once(
+            contents,
+            "                MyRequest request = new MyRequest(urlStr);\n",
+            """                // Rolling GitHub release assets can otherwise remain in the
+                // device's OkHttp cache after a new beta is published.
+                Uri requestUri = urlStr.buildUpon()
+                        .appendQueryParameter("cache", String.valueOf(System.currentTimeMillis()))
+                        .build();
+                MyRequest request = new MyRequest(requestUri);
+""",
+            "AppVersionChecker download cache handling",
+        )
+    elif (
+        contents.count(cache_marker) != 1
+        or contents.count("MyRequest request = new MyRequest(requestUri);") != 1
+    ):
+        raise RuntimeError(
+            "Upstream AppVersionChecker cache handling is partial; "
+            "refusing automatic conflict resolution"
+        )
+
+    return contents.replace("\n", "\r\n") if newline == "\r\n" else contents
+
+
+def resolve_relaytube_app_version_checker_conflict(
+    module_path: Path, source_commit: str
+) -> None:
+    upstream = git_file_contents(
+        source_commit, APP_VERSION_CHECKER_PATH, "upstream", cwd=module_path
+    )
+    relaytube = git_file_contents(
+        "HEAD", APP_VERSION_CHECKER_PATH, "RelayTube", cwd=module_path
+    )
+    contents = merge_relaytube_app_version_checker_contents(upstream, relaytube)
+    destination = module_path / APP_VERSION_CHECKER_PATH
+    with destination.open("w", encoding="utf-8", newline="") as output:
+        output.write(contents)
+    git(["add", APP_VERSION_CHECKER_PATH], module_path)
+    print("Preserved RelayTube update-manifest handling in AppVersionChecker.java.")
 
 
 def merge_relaytube_exoplayer_diagnostics(upstream_contents: str, relaytube_contents: str) -> str:
