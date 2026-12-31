@@ -457,21 +457,59 @@ def merge_relaytube_exoplayer_diagnostics(upstream_contents: str, relaytube_cont
         "    private Runnable mOnVideoLoaded;\n" + fields,
         "ExoPlayerController diagnostic fields",
     )
-    contents = replace_exactly_once(
-        contents,
-        "        mSabrLiveManifest = null; // set by the sabr live only\n"
-        "        mSabrLiveSeekBlocked = false;\n"
-        "        mSabrLiveStartPending = false;\n",
+    # SmartTube previously cleared three SABR-live fields at source open. The
+    # current upstream keeps a nullable SABR manifest, assigned immediately
+    # before prepare. Recognize both reviewed method layouts exactly; never
+    # erase upstream source lifecycle behavior or guess an injection point.
+    source_signature = "    private void openMediaSource(MediaSource mediaSource) {\n"
+    player_reset = (
+        "        resetPlayerState(); // fixes occasional video artifacts and problems with quality switching\n"
+    )
+    legacy_reset = (
         "        mSabrLiveManifest = null; // set by the sabr live only\n"
         "        mSabrLiveSeekBlocked = false;\n"
         "        mSabrLiveStartPending = false;\n"
+    )
+    diagnostics_reset = (
         "        mPrepareStartedAtMs = SystemClock.elapsedRealtime();\n"
         "        mFirstBufferingAtMs = 0;\n"
         "        mFirstTracksAtMs = 0;\n"
         "        mFirstLoadingFinishedAtMs = 0;\n"
-        "        mStartupReported = false;\n",
-        "ExoPlayerController source reset",
+        "        mStartupReported = false;\n"
     )
+    modern_method = (
+        source_signature + player_reset
+        + '        setQualityInfo("");\n\n'
+        + "        mTrackSelectorManager.setMergedSource(mediaSource instanceof MergingMediaSource);\n"
+        + "        mTrackSelectorManager.invalidate();\n"
+        + "        mOnSourceChanged = true;\n"
+        + "        mEventListener.onSourceChanged(getVideo());\n"
+        + "        mSabrManifest = mediaSource instanceof SabrMediaSource ? ((SabrMediaSource) mediaSource).getManifest() : null;\n"
+        + "        mPlayer.prepare(mediaSource);\n"
+        + "    }\n"
+    )
+    if contents.count(source_signature) != 1:
+        raise RuntimeError(
+            "Unexpected ExoPlayerController source reset; refusing automatic conflict resolution"
+        )
+    if source_signature + legacy_reset + player_reset in contents:
+        contents = replace_exactly_once(
+            contents,
+            source_signature + legacy_reset + player_reset,
+            source_signature + legacy_reset + diagnostics_reset + player_reset,
+            "ExoPlayerController legacy source reset",
+        )
+    elif modern_method in contents:
+        contents = replace_exactly_once(
+            contents,
+            modern_method,
+            modern_method.replace(source_signature, source_signature + diagnostics_reset, 1),
+            "ExoPlayerController nullable SABR source reset",
+        )
+    else:
+        raise RuntimeError(
+            "Unexpected ExoPlayerController source reset; refusing automatic conflict resolution"
+        )
     contents = replace_exactly_once(
         contents,
         "        mEventListener.onSourceChanged(getVideo());\n",
